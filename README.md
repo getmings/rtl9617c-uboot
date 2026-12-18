@@ -16,11 +16,14 @@ Note:
 TYFZA1 4GE and 2.5G use one U-Boot image. The V1.0.5 and V1.0.4 is use for
 pass the migration tools validation, that said, the uboot payload are actually same.
 
-The 2.5G external PHY is currently unsupported due to the following reasons:
-1. Upstream U-Boot does not provide an RTL8221B driver.
-2. The ported driver is currently unstable.
+The external 2.5G PHY (RTL8221B, HiSGMII) is supported in the recovery
+environment on Tianyi TYFZA1 and TYFCA1 (switch port 4, MDIO 7), so either the
+GE or the 2.5G jack can be used.
 
-Please use a 1GE port instead.
+Youhua PT1500-H10-CT wires its 2.5G PHY (MDIO 6) to the XGE port 6. That path
+is experimental: it reuses the OS serdes/XGE bring-up but has not been
+confirmed on hardware, and the 1GE ports keep working regardless. The other
+Youhua boards are not enabled yet.
 
 ## Build Dependencies
 

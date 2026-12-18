@@ -13,7 +13,7 @@
 
 #include <linux/types.h>
 
-#define RTL9617C_NI_PORTS	6
+#define RTL9617C_NI_PORTS	7
 
 struct rtl9617c_ni_port {
 	s8 phy_id;

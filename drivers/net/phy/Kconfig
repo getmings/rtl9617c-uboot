@@ -257,6 +257,13 @@ config PHY_NXP_TJA11XX
 	help
 	  Currently supports the NXP TJA1100 and TJA1101 PHY.
 
+config PHY_RTL8221B
+	bool "Realtek RTL8221B 2.5G Ethernet PHY (HiSGMII)"
+	help
+	  Driver for the Realtek RTL8221B 2.5G PHY behind the RTL9617C
+	  serdes port, including the revision 8 patch the part needs.  The
+	  PHY is Clause 45 only and is matched by ID.
+
 config PHY_REALTEK
 	bool "Realtek Ethernet PHYs support"
 

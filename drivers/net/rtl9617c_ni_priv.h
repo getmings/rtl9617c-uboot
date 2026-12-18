@@ -75,7 +75,17 @@ struct phy_device;
 
 #define PHY_POLL_TIMES 0x200
 
-#define PORT_MAX 6
+#define PORT_MAX 7
+
+/*
+ * Port 6 (external 2.5G PHY on the digital serdes) reaches the CPU XRAM
+ * through GE MAC 0, the way the QXGMII boards do.
+ */
+static inline unsigned int ni_mac_port(unsigned int port)
+{
+	return port == 6 ? 0 : port;
+}
+#define NI_GE_PORT_MAX 6	/* GE MACs; port 6 is the XGE MAC */
 
 
 typedef enum {
@@ -114,6 +124,7 @@ struct rtl9617c_ni_priv {
 	uint8_t active_scan;
 	uint8_t is_phyinited; /* for phy detect */
 	uint8_t is_qxsgmii;
+	u32 c45_only_mask; /* MDIO addresses reached with Clause 45 only */
 	unsigned long link_polled;
 
 	uint8_t rst_gpio_count;
@@ -274,5 +285,8 @@ static inline int _to_aal_speed(int speed)
 	}
 }
 
+
+/* rtl9617c_ni_serdes.c */
+void rtl9617c_ni_p4_lane_power_on(void);
 
 #endif /* __RTL9617C_NI_PRIV_H */

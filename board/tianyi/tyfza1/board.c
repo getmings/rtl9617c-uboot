@@ -35,8 +35,8 @@ int board_init(void)
 	rtk_board_reset_latch();
 #endif
 	/*
-	 * The merged image configures all four internal GPHYs; the 2.5G
-	 * board leaves its external RTL8221B port to the OS.
+	 * The merged image configures all four internal GPHYs; the external
+	 * RTL8221B (2.5G board) is driven by the NI driver, see network-2p5g.c.
 	 */
 	rtl9617c_gphy_init();
 

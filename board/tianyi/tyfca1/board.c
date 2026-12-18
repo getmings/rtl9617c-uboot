@@ -8,8 +8,8 @@
  *
  * The single GE jack hangs off the internal GPHYs (MDIO 1-4), so the NI needs
  * the same GPHY bring-up TYFZA1 uses. The panel's other jack is the external
- * 2.5G PHY on MDIO 7; U-Boot does not drive it, see
- * arch/arm/dts/rtl9617c-tianyi-tyfca1.dts.
+ * 2.5G PHY on MDIO 7, driven by the NI driver through the RTL8221B PHY
+ * driver; see network-2p5g.c and arch/arm/dts/rtl9617c-tianyi-tyfca1.dts.
  *
  * WIFI
  * ----
