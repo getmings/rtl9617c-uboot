@@ -8,7 +8,6 @@
 
 #include <config.h>
 #include <dm.h>
-#include <env.h>
 #include <init.h>
 #include <stdio.h>
 #include <vsprintf.h>
@@ -18,11 +17,14 @@
 #include <asm/arch/soc.h>
 #include <phy.h>
 #include <linux/delay.h>
+#include <linux/bitops.h>
+#include <linux/iopoll.h>
 #include <linux/ethtool.h>
 #include <rtl9617c_ni.h>
 #include "rtl9617c_ni_priv.h"
 
 #include "rtl9617c_ni_regs.h"
+#include "rtl9617c_ni_p6_tables.h"
 
 static void __p4_sds_1g_patch(void)
 {
@@ -1022,6 +1024,156 @@ static int __p5_sds_mode_set(aal_sds_mode_t mode, aal_sds_speed_t speed)
 	return CA_E_OK;
 }
 
+
+/*
+ * Port 6 with an external 2.5G PHY (HiSGMII/SGMII), e.g. Youhua PT1500.
+ *
+ * The XGE MAC of port 6 is fed by the digital serdes (SDS) at 0xf550d000 on
+ * top of the shared S3 lane that port 4 also uses.  The sequence mirrors the
+ * OS driver: QXGMII block reset, lane rate, SDS mode/pages, XGE MAC in GMII
+ * rate mode with the SGMII interface selected.  It is only run once the PHY
+ * reports a link, and again whenever the link speed changes.
+ */
+#define P6_SDS_BASE		0xf550d000
+#define P6_SDS_CTRL		(P6_SDS_BASE + 0x00)
+#define P6_SDS_CTRL_HOLD	BIT(0)
+#define P6_SDS_IFACE		(P6_SDS_BASE + 0x04)
+#define P6_SDS_IFACE_SEL	0x1f
+#define P6_SDS_LANE_MODE(n)	(P6_SDS_BASE + 0x08 + (n) * 4)
+#define P6_SDS_LANE_MODE_WORD	0x1ffff
+#define P6_SDS_LANES		4
+#define P6_SDS_IND_CMD		(P6_SDS_BASE + 0x4c)
+#define P6_SDS_IND_CMD_BUSY	BIT(31)
+#define P6_SDS_IND_CMD_WRITE	BIT(30)
+#define P6_SDS_IND_DATA		(P6_SDS_BASE + 0x50)
+#define P6_SDS_STATUS		(P6_SDS_BASE + 0x58)
+#define P6_SDS_STATUS_CLK_READY	BIT(13)
+#define P6_SDS_PMA_CTRL		0x160
+#define P6_SDS_PMA_CTRL_INIT	0x009f
+#define P6_SDS_CLK_TIMEOUT_US	3000000
+
+static void p6_rmw(u32 addr, u32 clear, u32 set)
+{
+	CA_REG_WRITE((CA_REG_READ(addr) & ~clear) | set, addr);
+}
+
+static void p6_sds_write(u32 addr, u16 val)
+{
+	CA_REG_WRITE(val, P6_SDS_IND_DATA);
+	udelay(20);
+	CA_REG_WRITE(P6_SDS_IND_CMD_BUSY | P6_SDS_IND_CMD_WRITE | addr,
+		     P6_SDS_IND_CMD);
+	udelay(20);
+}
+
+static void p6_sds_write_pages(const struct p6_sds_page *pages,
+			       unsigned int count)
+{
+	unsigned int i, reg;
+
+	for (i = 0; i < count; i++)
+		for (reg = 0; reg < P6_SDS_PAGE_REGS; reg++)
+			p6_sds_write(pages[i].page * P6_SDS_PAGE_REGS + reg,
+				     pages[i].val[reg]);
+}
+
+static int p6_sds_configure(int mbps)
+{
+	const struct p6_sds_page *pages;
+	unsigned int num_pages, lane;
+	u32 iface, mode, val;
+
+	switch (mbps) {
+	case 2500:
+		iface = 0x12;
+		mode = 0x5cf5;
+		pages = p6_sds_2500basex;
+		num_pages = ARRAY_SIZE(p6_sds_2500basex);
+		break;
+	case 1000:
+	case 100:
+	case 10:
+		iface = 0x02;
+		mode = mbps == 1000 ? 0x4cf6 : mbps == 100 ? 0x4cf5 : 0x4cf4;
+		pages = p6_sds_sgmii;
+		num_pages = ARRAY_SIZE(p6_sds_sgmii);
+		break;
+	default:
+		return CA_E_PARAM;
+	}
+
+	p6_rmw(P6_SDS_CTRL, 0, P6_SDS_CTRL_HOLD);
+	p6_rmw(P6_SDS_IFACE, P6_SDS_IFACE_SEL, 0);
+	udelay(1500);
+	p6_rmw(P6_SDS_IFACE, P6_SDS_IFACE_SEL, iface);
+	for (lane = 0; lane < P6_SDS_LANES; lane++)
+		p6_rmw(P6_SDS_LANE_MODE(lane), P6_SDS_LANE_MODE_WORD,
+				mode);
+
+	CA_REG_WRITE(P6_SDS_PMA_CTRL_INIT, P6_SDS_IND_DATA);
+	CA_REG_WRITE(P6_SDS_IND_CMD_BUSY | P6_SDS_IND_CMD_WRITE |
+		     P6_SDS_PMA_CTRL, P6_SDS_IND_CMD);
+	mdelay(2);
+
+	p6_sds_write_pages(p6_sds_common, ARRAY_SIZE(p6_sds_common));
+	p6_sds_write_pages(pages, num_pages);
+
+	p6_rmw(P6_SDS_CTRL, P6_SDS_CTRL_HOLD, 0);
+	if (readl_poll_timeout((void *)(ulong)P6_SDS_STATUS, val,
+			       val & P6_SDS_STATUS_CLK_READY,
+			       P6_SDS_CLK_TIMEOUT_US)) {
+		printf("p6: serdes clock not ready (status %08x)\n", val);
+		return CA_E_TIMEOUT;
+	}
+	mdelay(400);
+
+	return CA_E_OK;
+}
+
+static int __p6_sds_mode_set_ext_phy(aal_sds_speed_t speed)
+{
+	GLOBAL_BLOCK_RESET_t blk;
+	int mbps, rc;
+
+	switch (speed) {
+	case AAL_SDS_SPEED_2G5:
+		mbps = 2500;
+		break;
+	case AAL_SDS_SPEED_100M:
+		mbps = 100;
+		break;
+	case AAL_SDS_SPEED_10M:
+		mbps = 10;
+		break;
+	default:
+		mbps = 1000;
+		break;
+	}
+
+	/* Reset the QXGMII/SDS block, then program the shared S3 lane. */
+	blk.wrd = CORTINA_CA_REG_READ(GLOBAL_BLOCK_RESET);
+	blk.bf.reset_qxgmii = 1;
+	CORTINA_CA_REG_WRITE(blk.wrd, GLOBAL_BLOCK_RESET);
+	udelay(1);
+	blk.bf.reset_qxgmii = 0;
+	CORTINA_CA_REG_WRITE(blk.wrd, GLOBAL_BLOCK_RESET);
+
+	rc = __p4_sds_mode_set(AAL_SDS_MODE_SGMII, speed);
+	if (rc)
+		return rc;
+
+	/* Same enables the QXGMII bring-up uses to feed GE MAC 0. */
+	p6_rmw(QX_MISC_CNTL_1, 0, BIT(1));
+	rc = p6_sds_configure(mbps);
+	if (rc)
+		return rc;
+	p6_rmw(QX_MODE, 0, BIT(10));
+
+	__p6_mac_10g_config();
+
+	return CA_E_OK;
+}
+
 static int is_qxgmii;
 static int __p6_sds_mode_set(aal_sds_mode_t mode, aal_sds_speed_t speed)
 {
@@ -1030,6 +1182,9 @@ static int __p6_sds_mode_set(aal_sds_mode_t mode, aal_sds_speed_t speed)
 		is_qxgmii = 1;
 		ca_ni_p6_qxgmii_init();
 		break;
+
+	case AAL_SDS_MODE_SGMII:
+		return __p6_sds_mode_set_ext_phy(speed);
 
 	default:
 		return CA_E_PARAM;
@@ -1059,6 +1214,31 @@ static int rtl9617c_aal_sds_mode_set(unsigned int port, aal_sds_mode_t mode,
 	}
 }
 
+/*
+ * Power up and park the S3 serdes lane that feeds port 4.  This is the SoC
+ * side of the power-on the OS performs before it sets a rate: enable the lane
+ * in the PHY control register, switch on its power rail, release TX idle and
+ * load the MISC/PCS defaults.  aal_mode_sync() programs the actual rate once
+ * the external PHY reports a link.
+ */
+void rtl9617c_ni_p4_lane_power_on(void)
+{
+	u32 value;
+
+	value = CA_NE_SGMII_LP_REG_READ(GLOBAL_PHY_CONTROL);
+	CA_NE_SGMII_LP_REG_WRITE((value | BIT(25)) & ~BIT(26), GLOBAL_PHY_CONTROL);
+
+	value = CA_NE_SGMII_LP_REG_READ(GLOBAL_PHY_ISO_POWER_CTRL);
+	CA_NE_SGMII_LP_REG_WRITE((value | 0xc0080000) & ~0x6020,
+				 GLOBAL_PHY_ISO_POWER_CTRL);
+
+	/* Lane TX control: idle pattern. */
+	CA_NE_SGMII_LP_REG_WRITE(0x5359, 0xf460001c);
+
+	CA_NE_SGMII_LP_REG_WRITE(0x30, GLOBAL_PHY_SGMII_MISC_CONTROL);
+	CA_NE_SGMII_LP_REG_WRITE(0x34200248, GLOBAL_PHY_SGMII_PCS_CONTROL);
+}
+
 int aal_mode_sync(unsigned int port, aal_sds_mode_t mode,
 		  struct phy_device *phy)
 {
@@ -1077,10 +1257,17 @@ int aal_mode_sync(unsigned int port, aal_sds_mode_t mode,
 	if (speed < 0)
 		return -1;
 
-	if (port <= NI_PORT_5) {
+	if (ni_mac_port(port) <= NI_PORT_5) {
+		unsigned int mac = ni_mac_port(port);
 		int type = GE_MAC_INTF_GMII;
 
-		if ((phy->speed < SPEED_1000) && (!is_qxgmii))
+		/*
+		 * Internal GPHY ports switch to MII below 1G.  A GE port wired to
+		 * the SGMII/HiSGMII serdes (port 4, the external 2.5G PHY) has to
+		 * stay in GMII at 10/100M: the serdes already runs at that rate.
+		 */
+		if ((phy->speed < SPEED_1000) && (!is_qxgmii) &&
+		    (port != NI_PORT_4) && (port != NI_PORT_6))
 			type = GE_MAC_INTF_MII;
 
 		if ((port == NI_PORT_5) && (mode == AAL_SDS_MODE_RGMII))
@@ -1089,24 +1276,25 @@ int aal_mode_sync(unsigned int port, aal_sds_mode_t mode,
 			       GE_MAC_INTF_RGMII_100;
 
 		port_static_cfg.wrd = CORTINA_CA_REG_READ((NI_HV_PT_PORT_STATIC_CFG +
-							   APB0_NI_HV_PT_STRIDE * port));
+							   APB0_NI_HV_PT_STRIDE * mac));
 		port_static_cfg.bf.int_cfg = type;
 		CORTINA_CA_REG_WRITE(port_static_cfg.wrd,
-				     (NI_HV_PT_PORT_STATIC_CFG + APB0_NI_HV_PT_STRIDE * port));
+				     (NI_HV_PT_PORT_STATIC_CFG + APB0_NI_HV_PT_STRIDE * mac));
 
 		port_glb_cfg.wrd = CORTINA_CA_REG_READ((NI_HV_PT_PORT_GLB_CFG +
-							APB0_NI_HV_PT_STRIDE * port));
+							APB0_NI_HV_PT_STRIDE * mac));
 		port_glb_cfg.bf.speed = (phy->speed == SPEED_10) ? 1 : 0;
 		port_glb_cfg.bf.duplex = (phy->duplex == DUPLEX_HALF) ? 1 : 0;
 		CORTINA_CA_REG_WRITE(port_glb_cfg.wrd,
-				     (NI_HV_PT_PORT_GLB_CFG + APB0_NI_HV_PT_STRIDE * port));
+				     (NI_HV_PT_PORT_GLB_CFG + APB0_NI_HV_PT_STRIDE * mac));
 
 		if (is_qxgmii && (port <= NI_PORT_3))
 			ca_ni_p6_qxgmii_port_macForceAbility_set(port,
 								 _to_qx_ability_speed(phy->speed));
 	}
 
-	if (port >= NI_PORT_5) {
+	/* Port 4 is the SGMII/HiSGMII serdes; ports 5 and 6 have their own. */
+	if (port >= NI_PORT_4) {
 		rc = rtl9617c_aal_sds_mode_set(port, mode, speed);
 
 		if (rc)
@@ -1122,6 +1310,9 @@ void aal_set_active_port(unsigned int port)
 	NI_HV_GLB_INTF_RST_CONFIG_t  intf_rst_config;
 	NI_HV_GLB_STATIC_CFG_t static_cfg;
 
+	unsigned int req = port;
+
+	port = ni_mac_port(req);
 	intf_rst_config.wrd = CORTINA_CA_REG_READ(NI_HV_GLB_INTF_RST_CONFIG);
 
 	switch (port) {
@@ -1171,6 +1362,11 @@ void aal_set_active_port(unsigned int port)
 	/* Only one GMAC can connect to CPU */
 	static_cfg.wrd = CORTINA_CA_REG_READ(NI_HV_GLB_STATIC_CFG);
 	static_cfg.bf.port_to_cpu = port;
+	/* GE MAC 0 takes the digital serdes instead of its GPHY for port 6. */
+	if (req == NI_PORT_6)
+		static_cfg.bf.port0_qxgmii_sel = 1;
+	else if (!is_qxgmii)
+		static_cfg.bf.port0_qxgmii_sel = 0;
 	static_cfg.bf.txmib_mode = 1;
 	static_cfg.bf.rxmib_mode = 1;
 

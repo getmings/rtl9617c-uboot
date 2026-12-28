@@ -95,6 +95,11 @@ static void ni_enable_tx_rx(int port, int enable)
 	NI_HV_PT_RXMAC_CFG_t rxmac_cfg;
 	NI_HV_PT_TXMAC_CFG_t txmac_cfg;
 
+	port = ni_mac_port(port);
+
+	if (port >= NI_GE_PORT_MAX)
+		return;
+
 	/* Enable TX and RX functions */
 	rxmac_cfg.wrd = CORTINA_CA_REG_READ((NI_HV_PT_RXMAC_CFG + APB0_NI_HV_PT_STRIDE *
 					     port));
@@ -281,7 +286,10 @@ static int ca_miiphy_read(struct mii_dev *bus, int addr, int devad, int reg)
 	}
 
 	addr &= 0x1f;
-	if (addr == 7 && devad == MDIO_DEVAD_NONE) return 0xffff;
+	/* External 2.5G PHYs are Clause 45 only; keep C22 probing off them. */
+	if (devad == MDIO_DEVAD_NONE && bus->priv &&
+	    (((struct rtl9617c_ni_priv *)bus->priv)->c45_only_mask & BIT(addr)))
+		return 0xffff;
 
 	if (devad == MDIO_DEVAD_NONE)
 		result = __ca_mdio_c22_read(addr, reg, &value);
@@ -940,7 +948,7 @@ static int cortina_ni_write_hwaddr(struct udevice *dev)
 	mac_addr_cfg1.bf.mac_addr1 = mac[4];
 	CORTINA_CA_REG_WRITE(mac_addr_cfg1.wrd, NI_HV_GLB_MAC_ADDR_CFG1);
 
-	for (port = 0; port < PORT_MAX; port++) {
+	for (port = 0; port < NI_GE_PORT_MAX; port++) {
 		port_static_cfg.wrd = CORTINA_CA_REG_READ((NI_HV_PT_PORT_STATIC_CFG +
 							   APB0_NI_HV_PT_STRIDE * port));
 
@@ -1013,7 +1021,8 @@ static int cortina_of_to_plat(struct udevice *dev)
 	u32 v, nums[2];
 	static const char * const ids[] = { "p0-phy-config", "p1-phy-config",
 					    "p2-phy-config", "p3-phy-config",
-					    "p4-phy-config", "p5-phy-config" };
+					    "p4-phy-config", "p5-phy-config",
+					    "p6-phy-config" };
 
 	init_port_map(priv);
 
@@ -1034,6 +1043,10 @@ static int cortina_of_to_plat(struct udevice *dev)
 
 		priv->maps[i].phy_id = nums[0];
 		priv->maps[i].sds_mode = nums[1];
+
+		/* Ports 4 and 6 sit on serdes lanes with an external C45 PHY. */
+		if (i >= 4 && nums[1] == AAL_SDS_MODE_SGMII)
+			priv->c45_only_mask |= BIT(nums[0] & 0x1f);
 	}
 
 	ret = gpio_get_list_count(dev, "reset-gpios");
@@ -1072,6 +1085,10 @@ static int cortina_ni_probe(struct udevice *dev)
 		if (ret)
 			return ret;
 	}
+
+	/* An external 2.5G PHY hangs off the shared S3 serdes lane. */
+	if (priv->c45_only_mask)
+		rtl9617c_ni_p4_lane_power_on();
 	printf("CA NI version 0.9(DM_ETH)\n");
 
 	cortina_ni_reset(priv);
@@ -1126,6 +1143,7 @@ static int cortina_ni_probe(struct udevice *dev)
 	if (ret < 0)
 		return ret;
 
+	mdiodev->priv = priv;
 	priv->bus_int = mdiodev;
 
 	set_active_port(priv, 0);

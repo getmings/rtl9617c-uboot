@@ -31,13 +31,14 @@
  * lands on. Declaring only a guessed port would kill the recovery link on
  * units wired to a different one.
  *
- * Port 4 is deliberately left out: an undeclared port keeps phy_id = -1
- * from init_port_map() and is simply not probed, whereas declaring it would
- * make U-Boot try to bring up a 2.5G hisgmii link it cannot finish.
+ * Port 4 is declared with serdes mode 1 (SGMII/HiSGMII): the RTL8221B driver
+ * and the port 4 serdes bring the 2.5G jack up as a recovery link, and
+ * ni_auto_scan_active_port() adopts it when it is the one with a link.
  */
 &eth {
 	p0-phy-config = <1 0>;
 	p1-phy-config = <2 0>;
 	p2-phy-config = <3 0>;
 	p3-phy-config = <4 0>;
+	p4-phy-config = <7 1>;
 };

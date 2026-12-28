@@ -83,4 +83,6 @@
 	p1-phy-config = <2 0>;
 	p2-phy-config = <3 0>;
 	p3-phy-config = <4 0>;
+	/* 2.5G jack: RTL8221B on MDIO 6 behind port 6, serdes mode 1 (SGMII/HiSGMII). */
+	p6-phy-config = <6 1>;
 };
